@@ -232,6 +232,7 @@ const MainLayout = ({ children, hideSidebars: hideSidebarsProp }: MainLayoutProp
   // one dynamic case we actually have.
   const hideChromeOverride = useLayoutStore(s => s.hideChromeOverride)
   const hideMobileNavOverride = useLayoutStore(s => s.hideMobileNavOverride)
+  const isLocalChat = location.pathname.startsWith('/local-chat') || /^\/[a-z]{2}(?:-[A-Za-z]+)?\/local-chat(\/|$)/.test(location.pathname)
   const hideSidebars = hideChromeOverride || hideSidebarsProp || (isCaptive && (location.pathname.startsWith('/resources') || location.pathname.startsWith('/usernames') || location.pathname.startsWith('/faucet')))
 
   // Publish the bottom-nav height as a CSS variable so pages with their own
@@ -485,7 +486,7 @@ const MainLayout = ({ children, hideSidebars: hideSidebarsProp }: MainLayoutProp
         containerStyle={{ marginTop: "40px" }}
         toastOptions={{ removeDelay: 0 }}
       />
-      {!hideSidebars && (
+      {!hideSidebars && !isLocalChat && (
         <div className="hidden lg:block w-[280px]">
           <div className={`fixed border-l h-full w-[280px] z-30 transition-colors duration-300 ${
             // bg pin is intentional in dark mode: without it the right
@@ -625,6 +626,7 @@ const MainLayout = ({ children, hideSidebars: hideSidebarsProp }: MainLayoutProp
 
       {/* Mobile compose FAB */}
       {!hideSidebars && !isCaptive && !hideMobileNavOverride && !(
+        isLocalChat ||
         location.pathname.startsWith('/messages') ||
         location.pathname.startsWith('/usernames') ||
         location.pathname.startsWith('/wallet') ||

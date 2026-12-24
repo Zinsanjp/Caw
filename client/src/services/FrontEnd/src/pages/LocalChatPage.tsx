@@ -446,7 +446,7 @@ export const LocalChatPage: React.FC = () => {
       <aside
         className={`${
           mobileShowList ? 'flex' : 'hidden md:flex'
-        } flex-col w-full md:w-72 shrink-0 border-r ${borderCls}`}
+        } flex-col w-full md:w-64 shrink-0 border-r ${borderCls}`}
       >
         <div className={`flex items-center justify-between px-4 py-3 border-b ${borderCls}`}>
           <h1 className="font-bold text-lg truncate">{t.roomsTitle}</h1>
