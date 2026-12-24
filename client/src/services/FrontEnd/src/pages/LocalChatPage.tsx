@@ -1,25 +1,148 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useParams } from 'react-router-dom'
-import { useNavigate } from '~/utils/localizedRouter'
+import { Link as RouterLink, useParams } from 'react-router-dom'
+import { Link, useNavigate } from '~/utils/localizedRouter'
 import { useTheme } from '~/hooks/useTheme'
 import { useLocale } from '~/i18n/I18nProvider'
 import { useAuthStore } from '~/store/authStore'
+import { useTokenDataStore } from '~/store/tokenDataStore'
 import { useSignInModalStore } from '~/store/signInModalStore'
+import { translateTextDetailed, type TranslationResult } from '~/utils/translate'
 import {
   buildLocalChatWsUrl,
   createLocalChatRoom,
   deleteLocalChatMessage,
+  deleteLocalChatRoom,
+  fetchLocalChatBans,
+  fetchLocalChatHealth,
   fetchLocalChatMe,
   fetchLocalChatMessages,
   fetchLocalChatRooms,
   LOCAL_CHAT_ENABLED,
   moderateLocalChatBan,
   postLocalChatMessage,
+  revokeLocalChatBan,
+  type LocalChatBan,
   type LocalChatMessage,
   type LocalChatRoom,
   type LocalChatUser,
   type LocalChatWsEvent,
 } from '~/api/localChat'
+
+const URL_PATTERN = /https?:\/\/[^\s<>]+/gi
+const TRAILING_PUNCT_PATTERN = /[.,!?;:'"】」』）》\]、。，．！？…]+$/
+const CAW_SHARED_PATH_PATTERN = /^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/(?:caws|users|hashtags|local-chat)(?:\/|$)/i
+
+function splitTrailingUrlPunctuation(raw: string): { url: string; trailing: string } {
+  let url = raw
+  let trailing = ''
+
+  while (url.length > 0) {
+    const punctMatch = url.match(TRAILING_PUNCT_PATTERN)
+    if (punctMatch) {
+      trailing = punctMatch[0] + trailing
+      url = url.slice(0, -punctMatch[0].length)
+      continue
+    }
+    if (url.endsWith(')')) {
+      const opens = (url.match(/\(/g) || []).length
+      const closes = (url.match(/\)/g) || []).length
+      if (closes > opens) {
+        trailing = ')' + trailing
+        url = url.slice(0, -1)
+        continue
+      }
+    }
+    break
+  }
+
+  return { url, trailing }
+}
+
+function renderMessageWithLinks(
+  text: string,
+  peerOrigins: Set<string>,
+  linkClassName: string,
+  peerLinkTitle: string,
+): React.ReactNode {
+  const nodes: React.ReactNode[] = []
+  let lastIndex = 0
+  const regex = new RegExp(URL_PATTERN.source, 'gi')
+  let match: RegExpExecArray | null
+
+  while ((match = regex.exec(text)) !== null) {
+    const start = match.index
+    const raw = match[0]
+    if (start > lastIndex) {
+      nodes.push(text.slice(lastIndex, start))
+    }
+
+    const { url, trailing } = splitTrailingUrlPunctuation(raw)
+    let parsed: URL | null = null
+    try {
+      const u = new URL(url)
+      if (u.protocol === 'https:' || u.protocol === 'http:') {
+        parsed = u
+      }
+    } catch {
+      parsed = null
+    }
+
+    if (!parsed) {
+      nodes.push(raw)
+    } else {
+      const isSameOrigin =
+        typeof window !== 'undefined' && parsed.origin === window.location.origin
+      const isPeerSharedPath =
+        peerOrigins.has(parsed.origin) && CAW_SHARED_PATH_PATTERN.test(parsed.pathname)
+
+      if (isSameOrigin || isPeerSharedPath) {
+        const spaTo = `${parsed.pathname}${parsed.search}${parsed.hash}`
+        nodes.push(
+          <RouterLink
+            key={`${start}-${url}`}
+            to={spaTo}
+            title={isPeerSharedPath ? peerLinkTitle : undefined}
+            className={linkClassName}
+          >
+            {url}
+          </RouterLink>,
+        )
+      } else {
+        nodes.push(
+          <a
+            key={`${start}-${url}`}
+            href={parsed.toString()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={linkClassName}
+          >
+            {url}
+          </a>,
+        )
+      }
+      if (trailing) {
+        nodes.push(trailing)
+      }
+    }
+
+    lastIndex = start + raw.length
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex))
+  }
+  return nodes.length > 0 ? nodes : text
+}
+
+function sortRooms(list: LocalChatRoom[]): LocalChatRoom[] {
+  return [...list].sort((a, b) => {
+    if (a.isReadOnly !== b.isReadOnly) return a.isReadOnly ? -1 : 1
+    const aTime = a.lastMessageAt || a.createdAt
+    const bTime = b.lastMessageAt || b.createdAt
+    if (aTime !== bTime) return bTime.localeCompare(aTime)
+    return b.createdAt.localeCompare(a.createdAt)
+  })
+}
 
 export const LocalChatPage: React.FC = () => {
   const { roomId: routeRoomId } = useParams<{ roomId?: string }>()
@@ -30,6 +153,7 @@ export const LocalChatPage: React.FC = () => {
 
   const sessionToken = useAuthStore((s) => s.sessionToken)
   const authorizedTokenIds = useAuthStore((s) => s.authorizedTokenIds)
+  const activeTokenId = useTokenDataStore((s) => s.activeTokenId)
   const showSignIn = useSignInModalStore((s) => s.show)
 
   const [rooms, setRooms] = useState<LocalChatRoom[]>([])
@@ -44,15 +168,38 @@ export const LocalChatPage: React.FC = () => {
   const [showOffchainDetails, setShowOffchainDetails] = useState(false)
 
   const [me, setMe] = useState<LocalChatUser | null>(null)
+  const [meChecked, setMeChecked] = useState(false)
   const [draft, setDraft] = useState('')
   const [replyTo, setReplyTo] = useState<LocalChatMessage | null>(null)
   const [sending, setSending] = useState(false)
 
   const [showCreateRoom, setShowCreateRoom] = useState(false)
   const [newRoomName, setNewRoomName] = useState('')
-  const [newRoomSlug, setNewRoomSlug] = useState('')
   const [newRoomDesc, setNewRoomDesc] = useState('')
+  const [newRoomReadOnly, setNewRoomReadOnly] = useState(false)
   const [creatingRoom, setCreatingRoom] = useState(false)
+
+  // Moderation modals
+  const [banTarget, setBanTarget] = useState<LocalChatMessage | null>(null)
+  const [banDurationSec, setBanDurationSec] = useState<number | null>(3600)
+  const [banScope, setBanScope] = useState<'room' | 'global'>('room')
+  const [banReason, setBanReason] = useState('')
+  const [banSubmitting, setBanSubmitting] = useState(false)
+
+  const [showBanList, setShowBanList] = useState(false)
+  const [bans, setBans] = useState<LocalChatBan[]>([])
+  const [loadingBans, setLoadingBans] = useState(false)
+  const [unbanningId, setUnbanningId] = useState<string | null>(null)
+
+  // Sync peer origins for in-app SPA autolinking
+  const [peerOrigins, setPeerOrigins] = useState<string[]>([])
+  const peerOriginSet = useMemo(() => new Set(peerOrigins), [peerOrigins])
+
+  // Translation cache & UI state
+  const [translations, setTranslations] = useState<Record<string, TranslationResult>>({})
+  const [showTranslation, setShowTranslation] = useState<Record<string, boolean>>({})
+  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({})
+  const [translateErrors, setTranslateErrors] = useState<Record<string, string>>({})
 
   const [mobileShowList, setMobileShowList] = useState(!routeRoomId)
   const wsRef = useRef<WebSocket | null>(null)
@@ -62,19 +209,19 @@ export const LocalChatPage: React.FC = () => {
     () =>
       isJa
         ? {
-            disabledTitle: 'ローカルチャットは無効です',
+            disabledTitle: 'ルームは無効です',
             disabledDesc: '環境変数 VITE_LOCAL_CHAT_ENABLED=true を設定すると有効になります。',
-            roomsTitle: 'ローカルチャット',
+            roomsTitle: 'ルーム',
             newRoom: '新規ルーム',
             createRoom: '作成',
             cancel: 'キャンセル',
             roomName: 'ルーム名',
-            roomSlug: 'スラッグ（英数字・ハイフン）',
             roomDesc: '説明（任意）',
+            roomReadOnlyLabel: 'お知らせ（読み取り専用・一覧の上部に固定）',
             noRooms: 'ルームがありません。最初のルームを作成してください。',
             selectRoom: '左のリストからルームを選択してください。',
             offchainBanner:
-              'このチャットはオフチェーン（特定ノード間同期）です。オンチェーンには記録されず、運用変更や終了により履歴が消える場合があります。',
+              'このルームはオフチェーン（特定ノード間同期）です。オンチェーンには記録されず、運用変更や終了により履歴が消える場合があります。',
             learnMore: '詳しく見る',
             hideDetails: '閉じる',
             detailsItems: [
@@ -91,32 +238,65 @@ export const LocalChatPage: React.FC = () => {
             reply: '返信',
             replyingTo: '返信先',
             del: '削除',
-            muteBan: 'ミュート/BAN',
-            kick: 'キック',
+            translate: '翻訳',
+            translating: '翻訳中...',
+            hideTranslation: '原文に戻す',
+            translatedFrom: (lang: string) => `翻訳 (${lang.toUpperCase()})`,
+            translatedLabel: '翻訳',
+            translateError: '翻訳できませんでした（時間をおいて再試行してください）',
+            deleteRoom: 'ルーム削除',
+            confirmDeleteRoom: (name: string) =>
+              `ルーム「${name}」を削除しますか？`,
+            muteBan: 'ミュート/BAN（即時切断）',
             loginToPost: '投稿するにはCAWプロフィールNFTでのログインが必要です',
+            loginToView: 'このルームを閲覧・参加するには、CAWプロフィールNFTでのログインが必要です。',
+            peerLinkTitle: 'このノード内で開きます',
             signIn: 'ログイン',
-            readOnlyBadge: '読取専用',
+            readOnlyBadge: '📌 お知らせ',
             connected: '接続中',
             reconnecting: '再接続中...',
             emptyMessages: 'まだメッセージがありません。最初の投稿をしてみましょう！',
             confirmDelete: 'このメッセージを削除しますか？',
-            confirmBan: (tokenId: number) =>
-              `Token #${tokenId} を一時ミュート/BAN しますか？（OK で実行、キャンセルで中止）`,
+            banModalTitle: 'ミュート / BAN の設定',
+            banTargetLabel: '対象ユーザー',
+            banSelfError: '自分自身をミュート/BAN することはできません。',
+            banDuration: '期間',
+            banDurations: [
+              { label: '10分', value: 600 },
+              { label: '1時間', value: 3600 },
+              { label: '24時間', value: 86400 },
+              { label: '7日間', value: 604800 },
+              { label: '無期限（BAN）', value: null },
+            ] as Array<{ label: string; value: number | null }>,
+            banScopeLabel: '対象範囲',
+            banScopeRoom: 'このルームのみ',
+            banScopeGlobal: '全ルーム',
+            banReasonLabel: '理由（任意）',
+            banReasonPlaceholder: '例: スパム行為',
+            banExecute: '実行する',
+            banListBtn: 'BAN一覧',
+            banListTitle: '有効なミュート / BAN 一覧',
+            noBans: '現在有効なミュート / BAN はありません。',
+            unban: '解除',
+            permanent: '無期限',
+            globalScope: '全ルーム',
+            expiresAtLabel: '期限',
+            close: '閉じる',
           }
         : {
-            disabledTitle: 'Local Chat is disabled',
+            disabledTitle: 'Rooms is disabled',
             disabledDesc: 'Set VITE_LOCAL_CHAT_ENABLED=true to enable this experimental feature.',
-            roomsTitle: 'Local Chat',
+            roomsTitle: 'Rooms',
             newRoom: 'New Room',
             createRoom: 'Create',
             cancel: 'Cancel',
             roomName: 'Room name',
-            roomSlug: 'Slug (letters, numbers, hyphens)',
             roomDesc: 'Description (optional)',
+            roomReadOnlyLabel: 'Announcement (read-only, pinned at top)',
             noRooms: 'No rooms yet. Create the first one.',
             selectRoom: 'Select a room from the list.',
             offchainBanner:
-              'This chat is off-chain (synced across allowlisted nodes only). It is not recorded on-chain and history may disappear if operations change or end.',
+              'This room is off-chain (synced only between specific nodes). Messages are not recorded on-chain and may be removed due to operational changes or shutdown.',
             learnMore: 'Learn more',
             hideDetails: 'Close',
             detailsItems: [
@@ -133,16 +313,49 @@ export const LocalChatPage: React.FC = () => {
             reply: 'Reply',
             replyingTo: 'Replying to',
             del: 'Delete',
-            muteBan: 'Mute/BAN',
-            kick: 'Kick',
+            translate: 'Translate',
+            translating: 'Translating...',
+            hideTranslation: 'Hide translation',
+            translatedFrom: (lang: string) => `Translated (${lang.toUpperCase()})`,
+            translatedLabel: 'Translated',
+            translateError: 'Translation unavailable (please try again later)',
+            deleteRoom: 'Delete room',
+            confirmDeleteRoom: (name: string) => `Delete room "${name}"?`,
+            muteBan: 'Mute/BAN (disconnect)',
             loginToPost: 'Sign in with a CAW profile NFT to post',
+            loginToView: 'Sign in with a CAW Profile NFT to view and participate in Rooms.',
+            peerLinkTitle: 'Opens on this node',
             signIn: 'Sign in',
-            readOnlyBadge: 'Read-only',
+            readOnlyBadge: '📌 Notice',
             connected: 'Live',
             reconnecting: 'Reconnecting...',
             emptyMessages: 'No messages yet. Say hello!',
             confirmDelete: 'Delete this message?',
-            confirmBan: (tokenId: number) => `Mute/BAN Token #${tokenId}?`,
+            banModalTitle: 'Mute / BAN Settings',
+            banTargetLabel: 'Target user',
+            banSelfError: 'You cannot mute or ban yourself.',
+            banDuration: 'Duration',
+            banDurations: [
+              { label: '10 min', value: 600 },
+              { label: '1 hour', value: 3600 },
+              { label: '24 hours', value: 86400 },
+              { label: '7 days', value: 604800 },
+              { label: 'Permanent (BAN)', value: null },
+            ] as Array<{ label: string; value: number | null }>,
+            banScopeLabel: 'Scope',
+            banScopeRoom: 'This room only',
+            banScopeGlobal: 'All rooms',
+            banReasonLabel: 'Reason (optional)',
+            banReasonPlaceholder: 'e.g. spam',
+            banExecute: 'Apply',
+            banListBtn: 'Bans',
+            banListTitle: 'Active Mutes / Bans',
+            noBans: 'No active mutes or bans.',
+            unban: 'Unban',
+            permanent: 'Permanent',
+            globalScope: 'All rooms',
+            expiresAtLabel: 'Expires',
+            close: 'Close',
           },
     [isJa],
   )
@@ -166,31 +379,40 @@ export const LocalChatPage: React.FC = () => {
     }
   }, [routeRoomId])
 
+  const authorizedTokenIdsKey = authorizedTokenIds.join(',')
+
   // Load current user & admin role (supports HttpOnly cookie even when sessionToken is null after reload)
   useEffect(() => {
     let cancelled = false
     if (!LOCAL_CHAT_ENABLED) {
       setMe(null)
+      setMeChecked(true)
       return
     }
-    fetchLocalChatMe(sessionToken)
+    fetchLocalChatMe(sessionToken, activeTokenId)
       .then((u) => {
-        if (!cancelled) setMe(u)
+        if (!cancelled) {
+          setMe(u)
+          setMeChecked(true)
+        }
       })
       .catch(() => {
-        if (!cancelled) setMe(null)
+        if (!cancelled) {
+          setMe(null)
+          setMeChecked(true)
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [sessionToken, authorizedTokenIds.length])
+  }, [sessionToken, activeTokenId, authorizedTokenIdsKey])
 
-  // Load rooms
+  // Load rooms (only after authenticated NFT user is confirmed)
   const loadRooms = useCallback(async () => {
-    if (!LOCAL_CHAT_ENABLED) return
+    if (!LOCAL_CHAT_ENABLED || !me?.tokenId) return
     setLoadingRooms(true)
     try {
-      const list = await fetchLocalChatRooms()
+      const list = sortRooms(await fetchLocalChatRooms(sessionToken, activeTokenId))
       setRooms(list)
       setError(null)
       setSelectedRoomId((prev) => {
@@ -203,15 +425,37 @@ export const LocalChatPage: React.FC = () => {
     } finally {
       setLoadingRooms(false)
     }
-  }, [routeRoomId])
+  }, [routeRoomId, me?.tokenId, sessionToken, activeTokenId])
 
   useEffect(() => {
+    if (!me?.tokenId) {
+      setRooms([])
+      setMessages([])
+      setLoadingRooms(false)
+      return
+    }
     void loadRooms()
-  }, [loadRooms])
+  }, [loadRooms, me?.tokenId])
+
+  // Fetch sync peer origins once on mount (fallback to empty list on error)
+  useEffect(() => {
+    if (!LOCAL_CHAT_ENABLED) return
+    let cancelled = false
+    fetchLocalChatHealth()
+      .then((h) => {
+        if (!cancelled) setPeerOrigins(h.peerOrigins)
+      })
+      .catch(() => {
+        if (!cancelled) setPeerOrigins([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   // Load messages for selected room
   useEffect(() => {
-    if (!LOCAL_CHAT_ENABLED || !selectedRoomId) {
+    if (!LOCAL_CHAT_ENABLED || !me?.tokenId || !selectedRoomId) {
       setMessages([])
       setHasMoreHistory(false)
       return
@@ -220,7 +464,7 @@ export const LocalChatPage: React.FC = () => {
     setLoadingMessages(true)
     setError(null)
     setReplyTo(null)
-    fetchLocalChatMessages(selectedRoomId, { limit: 50 })
+    fetchLocalChatMessages(selectedRoomId, { limit: 50 }, sessionToken, activeTokenId)
       .then((list) => {
         if (cancelled) return
         setMessages(list)
@@ -236,18 +480,18 @@ export const LocalChatPage: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [selectedRoomId])
+  }, [selectedRoomId, me?.tokenId, sessionToken, activeTokenId])
 
-  // WebSocket with auto-reconnect
+  // WebSocket with auto-reconnect (only when authenticated)
   useEffect(() => {
-    if (!LOCAL_CHAT_ENABLED) return
+    if (!LOCAL_CHAT_ENABLED || !me?.tokenId) return
     let stopped = false
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     let backoff = 1000
 
     const connect = () => {
       if (stopped) return
-      const ws = new WebSocket(buildLocalChatWsUrl())
+      const ws = new WebSocket(buildLocalChatWsUrl(activeTokenId))
       wsRef.current = ws
 
       ws.onopen = () => {
@@ -257,7 +501,15 @@ export const LocalChatPage: React.FC = () => {
           ws.send(JSON.stringify({ type: 'subscribe', roomId: selectedRoomId }))
         }
         if (sessionToken) {
-          ws.send(JSON.stringify({ type: 'auth', token: sessionToken }))
+          ws.send(
+            JSON.stringify({
+              type: 'auth',
+              token: sessionToken,
+              ...(typeof activeTokenId === 'number' && activeTokenId > 0
+                ? { tokenId: activeTokenId }
+                : {}),
+            }),
+          )
         }
       }
 
@@ -273,14 +525,28 @@ export const LocalChatPage: React.FC = () => {
             const idx = prev.findIndex((r) => r.id === data.room.id)
             if (idx >= 0) {
               const next = [...prev]
-              next[idx] = data.room
-              return next
+              next[idx] = { ...data.room, lastMessageAt: data.room.lastMessageAt ?? prev[idx].lastMessageAt ?? null }
+              return sortRooms(next)
             }
-            return [...prev, data.room]
+            return sortRooms([...prev, data.room])
           })
         } else if (data.type === 'room_delete') {
           setRooms((prev) => prev.filter((r) => r.id !== data.roomId))
+          setSelectedRoomId((prev) => (prev === data.roomId ? null : prev))
+          if (data.roomId === selectedRoomId) {
+            setMessages([])
+          }
         } else if (data.type === 'message_create') {
+          setRooms((prev) =>
+            sortRooms(
+              prev.map((r) =>
+                r.id === data.message.roomId &&
+                (!r.lastMessageAt || data.message.createdAt > r.lastMessageAt)
+                  ? { ...r, lastMessageAt: data.message.createdAt }
+                  : r,
+              ),
+            ),
+          )
           if (data.message.roomId === selectedRoomId) {
             setMessages((prev) => {
               if (prev.some((m) => m.id === data.message.id)) return prev
@@ -320,7 +586,7 @@ export const LocalChatPage: React.FC = () => {
       wsRef.current?.close()
       wsRef.current = null
     }
-  }, [selectedRoomId, sessionToken, isJa])
+  }, [selectedRoomId, me?.tokenId, sessionToken, activeTokenId, isJa])
 
   const handleSelectRoom = (id: string) => {
     setSelectedRoomId(id)
@@ -329,13 +595,18 @@ export const LocalChatPage: React.FC = () => {
   }
 
   const handleLoadOlder = async () => {
-    if (!selectedRoomId || messages.length === 0 || loadingMore) return
+    if (!selectedRoomId || !me?.tokenId || messages.length === 0 || loadingMore) return
     setLoadingMore(true)
     try {
-      const older = await fetchLocalChatMessages(selectedRoomId, {
-        before: messages[0].createdAt,
-        limit: 50,
-      })
+      const older = await fetchLocalChatMessages(
+        selectedRoomId,
+        {
+          before: messages[0].createdAt,
+          limit: 50,
+        },
+        sessionToken,
+        activeTokenId,
+      )
       setHasMoreHistory(older.length >= 50)
       if (older.length > 0) {
         setMessages((prev) => {
@@ -361,8 +632,18 @@ export const LocalChatPage: React.FC = () => {
         selectedRoomId,
         draft.trim(),
         replyTo?.id ?? null,
+        activeTokenId,
       )
       setMessages((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]))
+      setRooms((prev) =>
+        sortRooms(
+          prev.map((r) =>
+            r.id === saved.roomId && (!r.lastMessageAt || saved.createdAt > r.lastMessageAt)
+              ? { ...r, lastMessageAt: saved.createdAt }
+              : r,
+          ),
+        ),
+      )
       setDraft('')
       setReplyTo(null)
       setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 20)
@@ -375,20 +656,24 @@ export const LocalChatPage: React.FC = () => {
 
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!canPost || !newRoomName.trim() || !newRoomSlug.trim() || creatingRoom) return
+    if (!canPost || !newRoomName.trim() || creatingRoom) return
     setCreatingRoom(true)
     setError(null)
     try {
-      const room = await createLocalChatRoom(sessionToken, {
-        name: newRoomName.trim(),
-        slug: newRoomSlug.trim(),
-        description: newRoomDesc.trim(),
-      })
-      setRooms((prev) => (prev.some((r) => r.id === room.id) ? prev : [...prev, room]))
+      const room = await createLocalChatRoom(
+        sessionToken,
+        {
+          name: newRoomName.trim(),
+          description: newRoomDesc.trim(),
+          ...(isAdmin && newRoomReadOnly ? { isReadOnly: true } : {}),
+        },
+        activeTokenId,
+      )
+      setRooms((prev) => (prev.some((r) => r.id === room.id) ? prev : sortRooms([...prev, room])))
       setShowCreateRoom(false)
       setNewRoomName('')
-      setNewRoomSlug('')
       setNewRoomDesc('')
+      setNewRoomReadOnly(false)
       handleSelectRoom(room.id)
     } catch (err: any) {
       setError(err?.message || 'Failed to create room')
@@ -397,29 +682,151 @@ export const LocalChatPage: React.FC = () => {
     }
   }
 
+  const handleDeleteRoom = async (room: LocalChatRoom) => {
+    if (!me || (room.createdByTokenId !== me.tokenId && !isAdmin)) return
+    if (!window.confirm(t.confirmDeleteRoom(room.name))) return
+    try {
+      await deleteLocalChatRoom(sessionToken, room.id, '', activeTokenId)
+      setRooms((prev) => {
+        const next = prev.filter((r) => r.id !== room.id)
+        if (selectedRoomId === room.id) {
+          setSelectedRoomId(next[0]?.id ?? null)
+          setMessages([])
+          if (next[0]) navigate(`/local-chat/${next[0].id}`)
+          else navigate('/local-chat')
+        }
+        return next
+      })
+    } catch (err: any) {
+      setError(err?.message || 'Failed to delete room')
+    }
+  }
+
   const handleDelete = async (msg: LocalChatMessage) => {
     if (!canPost || !window.confirm(t.confirmDelete)) return
     try {
-      await deleteLocalChatMessage(sessionToken, msg.roomId, msg.id)
+      await deleteLocalChatMessage(sessionToken, msg.roomId, msg.id, '', activeTokenId)
       setMessages((prev) => prev.filter((m) => m.id !== msg.id))
     } catch (err: any) {
       setError(err?.message || 'Failed to delete message')
     }
   }
 
-  const handleModAction = async (msg: LocalChatMessage, action: 'BAN' | 'KICK') => {
+  const openBanModal = (msg: LocalChatMessage) => {
     if (!isAdmin) return
-    if (action === 'BAN' && !window.confirm(t.confirmBan(msg.authorTokenId))) return
+    if (me && msg.authorTokenId === me.tokenId) {
+      setError(t.banSelfError)
+      return
+    }
+    setBanTarget(msg)
+    setBanDurationSec(3600)
+    setBanScope('room')
+    setBanReason('')
+  }
+
+  const handleSubmitBan = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!isAdmin || !banTarget || banSubmitting) return
+    if (me && banTarget.authorTokenId === me.tokenId) {
+      setError(t.banSelfError)
+      setBanTarget(null)
+      return
+    }
+    setBanSubmitting(true)
+    setError(null)
     try {
-      await moderateLocalChatBan(sessionToken, {
-        targetTokenId: msg.authorTokenId,
-        roomId: msg.roomId,
-        action,
-        durationSeconds: action === 'BAN' ? 3600 : null,
-        reason: action === 'BAN' ? 'Muted by node admin' : 'Kicked by node admin',
-      })
+      await moderateLocalChatBan(
+        sessionToken,
+        {
+          targetTokenId: banTarget.authorTokenId,
+          roomId: banScope === 'global' ? null : banTarget.roomId,
+          action: 'BAN',
+          durationSeconds: banDurationSec,
+          reason: banReason.trim(),
+        },
+        activeTokenId,
+      )
+      setBanTarget(null)
+      setBanReason('')
     } catch (err: any) {
       setError(err?.message || 'Moderation action failed')
+    } finally {
+      setBanSubmitting(false)
+    }
+  }
+
+  const openBanListModal = async () => {
+    if (!isAdmin) return
+    setShowBanList(true)
+    setLoadingBans(true)
+    setError(null)
+    try {
+      const list = await fetchLocalChatBans(sessionToken, activeTokenId)
+      setBans(list)
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load bans')
+    } finally {
+      setLoadingBans(false)
+    }
+  }
+
+  const handleToggleTranslate = async (msg: LocalChatMessage) => {
+    if (translatingIds[msg.id]) return
+    if (showTranslation[msg.id]) {
+      setShowTranslation((prev) => ({ ...prev, [msg.id]: false }))
+      return
+    }
+    if (translations[msg.id]) {
+      setTranslateErrors((prev) => {
+        if (!prev[msg.id]) return prev
+        const next = { ...prev }
+        delete next[msg.id]
+        return next
+      })
+      setShowTranslation((prev) => ({ ...prev, [msg.id]: true }))
+      return
+    }
+    setTranslatingIds((prev) => ({ ...prev, [msg.id]: true }))
+    setTranslateErrors((prev) => {
+      if (!prev[msg.id]) return prev
+      const next = { ...prev }
+      delete next[msg.id]
+      return next
+    })
+    try {
+      const targetLang = locale.split('-')[0] || 'en'
+      const result = await translateTextDetailed(msg.body, targetLang)
+      if (!result) {
+        setTranslateErrors((prev) => ({ ...prev, [msg.id]: t.translateError }))
+        return
+      }
+      setTranslations((prev) => ({ ...prev, [msg.id]: result }))
+      setShowTranslation((prev) => ({ ...prev, [msg.id]: true }))
+    } catch (err: any) {
+      setTranslateErrors((prev) => ({
+        ...prev,
+        [msg.id]: err?.message || t.translateError,
+      }))
+    } finally {
+      setTranslatingIds((prev) => {
+        const next = { ...prev }
+        delete next[msg.id]
+        return next
+      })
+    }
+  }
+
+  const handleUnban = async (banId: string) => {
+    if (!isAdmin || unbanningId) return
+    setUnbanningId(banId)
+    setError(null)
+    try {
+      await revokeLocalChatBan(sessionToken, banId, '', activeTokenId)
+      setBans((prev) => prev.filter((b) => b.id !== banId))
+    } catch (err: any) {
+      setError(err?.message || 'Failed to revoke ban')
+    } finally {
+      setUnbanningId(null)
     }
   }
 
@@ -440,8 +847,42 @@ export const LocalChatPage: React.FC = () => {
   const canPost = Boolean(me?.tokenId)
   const isAdmin = Boolean(me?.isAdmin)
 
+  if (!meChecked) {
+    return (
+      <div
+        className={`flex items-center justify-center h-[calc(100dvh-var(--app-mobile-header-h,56px)-var(--bottom-nav-h,0px))] md:h-screen ${panelBg}`}
+      >
+        <div className={`text-sm ${mutedCls}`}>{t.loading}</div>
+      </div>
+    )
+  }
+
+  if (!me?.tokenId) {
+    return (
+      <div
+        className={`flex items-center justify-center p-6 h-[calc(100dvh-var(--app-mobile-header-h,56px)-var(--bottom-nav-h,0px))] md:h-screen ${panelBg}`}
+      >
+        <div
+          className={`max-w-md w-full rounded-2xl border p-6 text-center space-y-4 ${borderCls} ${
+            isDark ? 'bg-zinc-950' : 'bg-gray-50'
+          }`}
+        >
+          <h1 className="text-lg font-bold">{t.roomsTitle}</h1>
+          <p className={`text-sm ${mutedCls}`}>{t.loginToView}</p>
+          <button
+            type="button"
+            onClick={() => showSignIn()}
+            className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-yellow-500 text-black hover:bg-yellow-400 cursor-pointer"
+          >
+            {t.signIn}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   return (
-    <div className={`flex h-[calc(100dvh-1px)] max-h-[100dvh] overflow-hidden ${panelBg}`}>
+    <div className={`flex h-[calc(100dvh-var(--app-mobile-header-h,56px)-var(--bottom-nav-h,0px))] md:h-screen overflow-hidden ${panelBg}`}>
       {/* Left pane: Room list */}
       <aside
         className={`${
@@ -473,19 +914,22 @@ export const LocalChatPage: React.FC = () => {
             />
             <input
               type="text"
-              value={newRoomSlug}
-              onChange={(e) => setNewRoomSlug(e.target.value)}
-              placeholder={t.roomSlug}
-              className={`w-full px-2.5 py-1.5 rounded-lg text-sm border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
-              required
-            />
-            <input
-              type="text"
               value={newRoomDesc}
               onChange={(e) => setNewRoomDesc(e.target.value)}
               placeholder={t.roomDesc}
               className={`w-full px-2.5 py-1.5 rounded-lg text-sm border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
             />
+            {isAdmin && (
+              <label className={`flex items-start gap-2 text-xs cursor-pointer select-none ${mutedCls}`}>
+                <input
+                  type="checkbox"
+                  checked={newRoomReadOnly}
+                  onChange={(e) => setNewRoomReadOnly(e.target.checked)}
+                  className="mt-0.5 accent-yellow-500 cursor-pointer"
+                />
+                <span>{t.roomReadOnlyLabel}</span>
+              </label>
+            )}
             <div className="flex gap-2 justify-end">
               <button
                 type="button"
@@ -567,9 +1011,29 @@ export const LocalChatPage: React.FC = () => {
               )}
             </div>
           </div>
-          <div className="flex items-center gap-1.5 text-xs shrink-0">
-            <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-green-500' : 'bg-yellow-500 animate-pulse'}`} />
-            <span className={mutedCls}>{wsConnected ? t.connected : t.reconnecting}</span>
+          <div className="flex items-center gap-2 text-xs shrink-0">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => void openBanListModal()}
+                className={`px-2 py-1 rounded border ${borderCls} hover:bg-white/10 cursor-pointer`}
+              >
+                {t.banListBtn}
+              </button>
+            )}
+            {selectedRoom && me && (selectedRoom.createdByTokenId === me.tokenId || isAdmin) && (
+              <button
+                type="button"
+                onClick={() => void handleDeleteRoom(selectedRoom)}
+                className="px-2 py-1 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 cursor-pointer"
+              >
+                {t.deleteRoom}
+              </button>
+            )}
+            <div className="flex items-center gap-1.5">
+              <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-green-500' : 'bg-yellow-500 animate-pulse'}`} />
+              <span className={mutedCls}>{wsConnected ? t.connected : t.reconnecting}</span>
+            </div>
           </div>
         </header>
 
@@ -646,10 +1110,22 @@ export const LocalChatPage: React.FC = () => {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-3 text-xs mb-1">
-                        <span className="font-semibold truncate">
-                          {msg.authorDisplayName || `@${msg.authorUsername}`}
-                        </span>
-                        <span className={mutedCls}>
+                        <Link
+                          to={`/users/${encodeURIComponent(msg.authorUsername)}`}
+                          className="flex items-center gap-1.5 min-w-0 font-semibold hover:underline"
+                        >
+                          {msg.authorAvatar && (
+                            <img
+                              src={msg.authorAvatar}
+                              alt={msg.authorUsername}
+                              className="w-5 h-5 rounded-full object-cover shrink-0"
+                            />
+                          )}
+                          <span className="truncate">
+                            {msg.authorDisplayName || `@${msg.authorUsername}`}
+                          </span>
+                        </Link>
+                        <span className={`${mutedCls} shrink-0`}>
                           {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                         </span>
                       </div>
@@ -658,8 +1134,54 @@ export const LocalChatPage: React.FC = () => {
                           @{parent.authorUsername}: {parent.body}
                         </div>
                       )}
-                      <div className="text-sm whitespace-pre-wrap break-words">{msg.body}</div>
+                      <div className="text-sm whitespace-pre-wrap break-words">
+                        {renderMessageWithLinks(
+                          msg.body,
+                          peerOriginSet,
+                          `break-all underline ${isDark ? 'text-yellow-400 hover:text-yellow-300' : 'text-blue-600 hover:text-blue-500'}`,
+                          t.peerLinkTitle,
+                        )}
+                      </div>
+                      {showTranslation[msg.id] && translations[msg.id] && (
+                        <div
+                          className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-sm whitespace-pre-wrap break-words ${
+                            isDark
+                              ? 'border-white/10 bg-white/5 text-gray-200'
+                              : 'border-gray-200 bg-white/80 text-gray-700'
+                          }`}
+                        >
+                          <div className={`mb-0.5 text-[10px] ${mutedCls}`}>
+                            {translations[msg.id].sourceLanguage &&
+                            translations[msg.id].sourceLanguage !== 'auto'
+                              ? t.translatedFrom(translations[msg.id].sourceLanguage)
+                              : t.translatedLabel}
+                          </div>
+                          {renderMessageWithLinks(
+                            translations[msg.id].text,
+                            peerOriginSet,
+                            `break-all underline ${isDark ? 'text-yellow-400 hover:text-yellow-300' : 'text-blue-600 hover:text-blue-500'}`,
+                            t.peerLinkTitle,
+                          )}
+                        </div>
+                      )}
+                      {translateErrors[msg.id] && (
+                        <div className="mt-1 text-[11px] text-red-400">
+                          {translateErrors[msg.id]}
+                        </div>
+                      )}
                       <div className="flex items-center gap-3 mt-1.5 text-[11px] opacity-80">
+                        <button
+                          type="button"
+                          disabled={Boolean(translatingIds[msg.id])}
+                          onClick={() => void handleToggleTranslate(msg)}
+                          className={`${mutedCls} hover:underline disabled:opacity-50 cursor-pointer`}
+                        >
+                          {translatingIds[msg.id]
+                            ? t.translating
+                            : showTranslation[msg.id]
+                              ? t.hideTranslation
+                              : t.translate}
+                        </button>
                         {canPost && (
                           <button
                             type="button"
@@ -679,22 +1201,13 @@ export const LocalChatPage: React.FC = () => {
                           </button>
                         )}
                         {isAdmin && !isOwn && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void handleModAction(msg, 'KICK')}
-                              className="text-amber-400 hover:underline cursor-pointer"
-                            >
-                              {t.kick}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleModAction(msg, 'BAN')}
-                              className="text-red-500 hover:underline cursor-pointer"
-                            >
-                              {t.muteBan}
-                            </button>
-                          </>
+                          <button
+                            type="button"
+                            onClick={() => openBanModal(msg)}
+                            className="text-red-500 hover:underline cursor-pointer"
+                          >
+                            {t.muteBan}
+                          </button>
                         )}
                       </div>
                     </div>
@@ -707,9 +1220,9 @@ export const LocalChatPage: React.FC = () => {
         </div>
 
         {/* Composer */}
-        <footer className={`p-3 border-t ${borderCls} shrink-0`}>
+        <footer className={`px-2 py-1.5 md:p-3 border-t ${borderCls} shrink-0`}>
           {replyTo && (
-            <div className={`flex items-center justify-between text-xs mb-2 px-2.5 py-1 rounded ${isDark ? 'bg-zinc-900' : 'bg-gray-100'}`}>
+            <div className={`flex items-center justify-between text-xs mb-1 md:mb-2 px-2 py-0.5 md:px-2.5 md:py-1 rounded ${isDark ? 'bg-zinc-900' : 'bg-gray-100'}`}>
               <span className="truncate">
                 {t.replyingTo} @{replyTo.authorUsername}: {replyTo.body}
               </span>
@@ -724,7 +1237,7 @@ export const LocalChatPage: React.FC = () => {
           )}
 
           {canPost && selectedRoom ? (
-            <form onSubmit={handleSend} className="flex items-end gap-2">
+            <form onSubmit={handleSend} className="flex items-end gap-1.5 md:gap-2">
               <textarea
                 rows={1}
                 value={draft}
@@ -737,32 +1250,205 @@ export const LocalChatPage: React.FC = () => {
                 }}
                 maxLength={2000}
                 placeholder={t.placeholder}
-                className={`flex-1 resize-none rounded-xl px-3 py-2 text-sm border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
+                className={`flex-1 resize-none rounded-xl px-2.5 py-1.5 min-h-[36px] h-9 text-sm leading-5 md:px-3 md:py-2 md:min-h-[3.5rem] md:h-14 md:text-sm border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
               />
               <button
                 type="submit"
                 disabled={sending || !draft.trim()}
-                className="px-4 py-2 rounded-xl text-sm font-semibold bg-yellow-500 text-black hover:bg-yellow-400 disabled:opacity-50 cursor-pointer shrink-0"
+                className="h-9 px-3 md:h-auto md:px-4 md:py-2 rounded-xl text-sm font-semibold bg-yellow-500 text-black hover:bg-yellow-400 disabled:opacity-50 cursor-pointer shrink-0"
               >
                 {t.send}
               </button>
             </form>
           ) : (
-            <div className="flex items-center justify-between gap-3 py-1">
+            <div className="flex items-center justify-between gap-3 py-0.5 md:py-1">
               <span className={`text-xs ${mutedCls}`}>{t.loginToPost}</span>
               <button
                 type="button"
                 onClick={() => showSignIn()}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-yellow-500 text-black hover:bg-yellow-400 cursor-pointer shrink-0"
+                className="px-3 py-1 md:py-1.5 rounded-lg text-xs font-semibold bg-yellow-500 text-black hover:bg-yellow-400 cursor-pointer shrink-0"
               >
                 {t.signIn}
               </button>
             </div>
           )}
 
-          <div className={`mt-1.5 text-[11px] ${mutedCls}`}>{t.formNote}</div>
+          <div className={`mt-0.5 text-[10px] leading-tight md:mt-1 md:text-xs ${mutedCls}`}>{t.formNote}</div>
         </footer>
       </section>
+
+      {/* Mute / BAN modal */}
+      {banTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => !banSubmitting && setBanTarget(null)}
+        >
+          <form
+            onSubmit={handleSubmitBan}
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-2xl border p-5 space-y-4 ${borderCls} ${
+              isDark ? 'bg-zinc-950 text-white' : 'bg-white text-gray-900'
+            }`}
+          >
+            <h2 className="text-base font-bold">{t.banModalTitle}</h2>
+            <div className={`text-xs ${mutedCls}`}>
+              {t.banTargetLabel}:{' '}
+              <span className="font-semibold text-current">
+                @{banTarget.authorUsername} (Token #{banTarget.authorTokenId})
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold">{t.banDuration}</label>
+              <div className="flex flex-wrap gap-2">
+                {t.banDurations.map((opt) => {
+                  const active = banDurationSec === opt.value
+                  return (
+                    <button
+                      key={String(opt.value)}
+                      type="button"
+                      onClick={() => setBanDurationSec(opt.value)}
+                      className={`px-3 py-1.5 rounded-lg text-xs border cursor-pointer ${
+                        active
+                          ? 'bg-red-500 border-red-500 text-white font-semibold'
+                          : `${borderCls} ${isDark ? 'hover:bg-white/10' : 'hover:bg-gray-100'}`
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold">{t.banScopeLabel}</label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBanScope('room')}
+                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs border cursor-pointer ${
+                    banScope === 'room'
+                      ? 'bg-yellow-500 border-yellow-500 text-black font-semibold'
+                      : `${borderCls} ${isDark ? 'hover:bg-white/10' : 'hover:bg-gray-100'}`
+                  }`}
+                >
+                  {t.banScopeRoom}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBanScope('global')}
+                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs border cursor-pointer ${
+                    banScope === 'global'
+                      ? 'bg-yellow-500 border-yellow-500 text-black font-semibold'
+                      : `${borderCls} ${isDark ? 'hover:bg-white/10' : 'hover:bg-gray-100'}`
+                  }`}
+                >
+                  {t.banScopeGlobal}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold">{t.banReasonLabel}</label>
+              <input
+                type="text"
+                maxLength={500}
+                value={banReason}
+                onChange={(e) => setBanReason(e.target.value)}
+                placeholder={t.banReasonPlaceholder}
+                className={`w-full px-3 py-2 rounded-lg text-sm border ${borderCls} ${
+                  isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'
+                }`}
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={banSubmitting}
+                onClick={() => setBanTarget(null)}
+                className={`px-3 py-1.5 rounded-lg text-xs border ${borderCls} cursor-pointer`}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={banSubmitting}
+                className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-500 disabled:opacity-50 cursor-pointer"
+              >
+                {t.banExecute}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Active BAN list modal */}
+      {showBanList && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setShowBanList(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg max-h-[80vh] flex flex-col rounded-2xl border p-5 space-y-4 ${borderCls} ${
+              isDark ? 'bg-zinc-950 text-white' : 'bg-white text-gray-900'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold">{t.banListTitle}</h2>
+              <button
+                type="button"
+                onClick={() => setShowBanList(false)}
+                className={`px-2.5 py-1 rounded-lg text-xs border ${borderCls} cursor-pointer`}
+              >
+                {t.close}
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2">
+              {loadingBans ? (
+                <div className={`text-sm py-6 text-center ${mutedCls}`}>{t.loading}</div>
+              ) : bans.length === 0 ? (
+                <div className={`text-sm py-6 text-center ${mutedCls}`}>{t.noBans}</div>
+              ) : (
+                bans.map((b) => {
+                  const roomObj = b.roomId ? rooms.find((r) => r.id === b.roomId) : null
+                  return (
+                    <div
+                      key={b.id}
+                      className={`flex items-center justify-between gap-3 rounded-xl border p-3 ${borderCls}`}
+                    >
+                      <div className="min-w-0 space-y-0.5 text-xs">
+                        <div className="font-semibold">
+                          Token #{b.targetTokenId}{' '}
+                          <span className={`font-normal ${mutedCls}`}>
+                            ({roomObj ? `#${roomObj.name}` : b.roomId ? b.roomId.slice(0, 8) : t.globalScope})
+                          </span>
+                        </div>
+                        <div className={mutedCls}>
+                          {t.expiresAtLabel}:{' '}
+                          {b.expiresAt ? new Date(b.expiresAt).toLocaleString() : t.permanent}
+                        </div>
+                        {b.reason && <div className="truncate opacity-80">{b.reason}</div>}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={unbanningId === b.id}
+                        onClick={() => void handleUnban(b.id)}
+                        className="px-3 py-1 rounded-lg text-xs font-semibold border border-green-500/40 text-green-400 hover:bg-green-500/10 disabled:opacity-50 cursor-pointer shrink-0"
+                      >
+                        {t.unban}
+                      </button>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

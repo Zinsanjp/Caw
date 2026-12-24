@@ -336,7 +336,7 @@ const Sidebar: React.FC<SidebarProps> = ({ onNavigate, inDrawer = false }) => {
              >
               <HiOutlineHashtag className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
               <span className="font-medium text-base sm:text-lg min-w-0 truncate">
-                {locale.startsWith('ja') ? 'チャット' : 'Chat'}
+                {locale.startsWith('ja') ? 'ルーム' : 'Rooms'}
               </span>
              </NavLink>
            )}

@@ -19,6 +19,7 @@ export interface LocalChatRoom {
   createdAt: string
   updatedAt: string
   deletedAt: string | null
+  lastMessageAt?: string | null
 }
 
 export interface LocalChatMessage {
@@ -44,6 +45,17 @@ export interface LocalChatUser {
   isAdmin: boolean
 }
 
+export interface LocalChatBan {
+  id: string
+  roomId: string | null
+  targetTokenId: number
+  reason: string
+  expiresAt: string | null
+  createdByTokenId: number
+  createdAt: string
+  revokedAt: string | null
+}
+
 export type LocalChatWsEvent =
   | { type: 'subscribed'; roomId: string }
   | { type: 'authenticated'; tokenId: number }
@@ -55,12 +67,15 @@ export type LocalChatWsEvent =
   | { type: 'error'; message: string }
   | { type: 'pong' }
 
-function authHeaders(sessionToken: string | null): HeadersInit {
+function authHeaders(sessionToken: string | null, activeTokenId?: number | null): HeadersInit {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
   if (sessionToken) {
     headers['x-session-token'] = sessionToken
+  }
+  if (typeof activeTokenId === 'number' && Number.isInteger(activeTokenId) && activeTokenId > 0) {
+    headers['x-caw-token-id'] = String(activeTokenId)
   }
   return headers
 }
@@ -80,10 +95,26 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   return body as T
 }
 
-export async function fetchLocalChatMe(sessionToken: string | null): Promise<LocalChatUser | null> {
+export async function fetchLocalChatHealth(): Promise<{ peerOrigins: string[] }> {
+  const res = await fetch(`${LOCAL_CHAT_API_BASE}/health`, {
+    credentials: 'include',
+    cache: 'no-store',
+  })
+  const data = await parseJsonOrThrow<{ peerOrigins?: unknown }>(res)
+  const peerOrigins = Array.isArray(data?.peerOrigins)
+    ? data.peerOrigins.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    : []
+  return { peerOrigins }
+}
+
+export async function fetchLocalChatMe(
+  sessionToken: string | null,
+  activeTokenId?: number | null,
+): Promise<LocalChatUser | null> {
   const res = await fetch(`${LOCAL_CHAT_API_BASE}/me`, {
     credentials: 'include',
-    headers: authHeaders(sessionToken),
+    cache: 'no-store',
+    headers: authHeaders(sessionToken, activeTokenId),
   })
   if (res.status === 401 || res.status === 403) return null
   const data = await parseJsonOrThrow<{ authenticated?: boolean; user?: LocalChatUser }>(res)
@@ -91,9 +122,14 @@ export async function fetchLocalChatMe(sessionToken: string | null): Promise<Loc
   return data.user
 }
 
-export async function fetchLocalChatRooms(): Promise<LocalChatRoom[]> {
+export async function fetchLocalChatRooms(
+  sessionToken: string | null = null,
+  activeTokenId?: number | null,
+): Promise<LocalChatRoom[]> {
   const res = await fetch(`${LOCAL_CHAT_API_BASE}/rooms`, {
     credentials: 'include',
+    cache: 'no-store',
+    headers: authHeaders(sessionToken, activeTokenId),
   })
   const data = await parseJsonOrThrow<{ rooms: LocalChatRoom[] }>(res)
   return data.rooms
@@ -102,33 +138,55 @@ export async function fetchLocalChatRooms(): Promise<LocalChatRoom[]> {
 export async function createLocalChatRoom(
   sessionToken: string | null,
   input: {
-    slug: string
+    slug?: string
     name: string
     description?: string
     isReadOnly?: boolean
     slowModeSeconds?: number
   },
+  activeTokenId?: number | null,
 ): Promise<LocalChatRoom> {
   const res = await fetch(`${LOCAL_CHAT_API_BASE}/rooms`, {
     method: 'POST',
     credentials: 'include',
-    headers: authHeaders(sessionToken),
+    headers: authHeaders(sessionToken, activeTokenId),
     body: JSON.stringify(input),
   })
   const data = await parseJsonOrThrow<{ room: LocalChatRoom }>(res)
   return data.room
 }
 
+export async function deleteLocalChatRoom(
+  sessionToken: string | null,
+  roomId: string,
+  reason = '',
+  activeTokenId?: number | null,
+): Promise<void> {
+  const res = await fetch(`${LOCAL_CHAT_API_BASE}/rooms/${encodeURIComponent(roomId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: authHeaders(sessionToken, activeTokenId),
+    body: JSON.stringify({ reason }),
+  })
+  await parseJsonOrThrow<{ ok: true }>(res)
+}
+
 export async function fetchLocalChatMessages(
   roomId: string,
   options: { before?: string; limit?: number } = {},
+  sessionToken: string | null = null,
+  activeTokenId?: number | null,
 ): Promise<LocalChatMessage[]> {
   const q = new URLSearchParams()
   if (options.before) q.set('before', options.before)
   q.set('limit', String(options.limit ?? 50))
   const res = await fetch(
     `${LOCAL_CHAT_API_BASE}/rooms/${encodeURIComponent(roomId)}/messages?${q.toString()}`,
-    { credentials: 'include' },
+    {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: authHeaders(sessionToken, activeTokenId),
+    },
   )
   const data = await parseJsonOrThrow<{ messages: LocalChatMessage[] }>(res)
   return data.messages
@@ -139,11 +197,12 @@ export async function postLocalChatMessage(
   roomId: string,
   body: string,
   replyToId: string | null = null,
+  activeTokenId?: number | null,
 ): Promise<LocalChatMessage> {
   const res = await fetch(`${LOCAL_CHAT_API_BASE}/rooms/${encodeURIComponent(roomId)}/messages`, {
     method: 'POST',
     credentials: 'include',
-    headers: authHeaders(sessionToken),
+    headers: authHeaders(sessionToken, activeTokenId),
     body: JSON.stringify({ body, replyToId }),
   })
   const data = await parseJsonOrThrow<{ message: LocalChatMessage }>(res)
@@ -155,16 +214,45 @@ export async function deleteLocalChatMessage(
   roomId: string,
   messageId: string,
   reason = '',
+  activeTokenId?: number | null,
 ): Promise<void> {
   const res = await fetch(
     `${LOCAL_CHAT_API_BASE}/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`,
     {
       method: 'DELETE',
       credentials: 'include',
-      headers: authHeaders(sessionToken),
+      headers: authHeaders(sessionToken, activeTokenId),
       body: JSON.stringify({ reason }),
     },
   )
+  await parseJsonOrThrow<{ ok: true }>(res)
+}
+
+export async function fetchLocalChatBans(
+  sessionToken: string | null,
+  activeTokenId?: number | null,
+): Promise<LocalChatBan[]> {
+  const res = await fetch(`${LOCAL_CHAT_API_BASE}/mod/bans`, {
+    credentials: 'include',
+    cache: 'no-store',
+    headers: authHeaders(sessionToken, activeTokenId),
+  })
+  const data = await parseJsonOrThrow<{ bans: LocalChatBan[] }>(res)
+  return data.bans
+}
+
+export async function revokeLocalChatBan(
+  sessionToken: string | null,
+  banId: string,
+  reason = '',
+  activeTokenId?: number | null,
+): Promise<void> {
+  const res = await fetch(`${LOCAL_CHAT_API_BASE}/mod/bans/${encodeURIComponent(banId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: authHeaders(sessionToken, activeTokenId),
+    body: JSON.stringify({ reason }),
+  })
   await parseJsonOrThrow<{ ok: true }>(res)
 }
 
@@ -177,24 +265,28 @@ export async function moderateLocalChatBan(
     durationSeconds?: number | null
     action?: 'BAN' | 'KICK'
   },
+  activeTokenId?: number | null,
 ): Promise<void> {
   const res = await fetch(`${LOCAL_CHAT_API_BASE}/mod/bans`, {
     method: 'POST',
     credentials: 'include',
-    headers: authHeaders(sessionToken),
+    headers: authHeaders(sessionToken, activeTokenId),
     body: JSON.stringify(input),
   })
   await parseJsonOrThrow<unknown>(res)
 }
 
-export function buildLocalChatWsUrl(): string {
+export function buildLocalChatWsUrl(activeTokenId?: number | null): string {
+  const hasTokenId =
+    typeof activeTokenId === 'number' && Number.isInteger(activeTokenId) && activeTokenId > 0
   if (/^https?:\/\//i.test(LOCAL_CHAT_API_BASE)) {
     const u = new URL(LOCAL_CHAT_API_BASE)
     u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'
     u.pathname = `${u.pathname.replace(/\/+$/, '')}/ws`
-    u.search = ''
+    u.search = hasTokenId ? `?tokenId=${encodeURIComponent(String(activeTokenId))}` : ''
     return u.toString()
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}${LOCAL_CHAT_API_BASE}/ws`
+  const query = hasTokenId ? `?tokenId=${encodeURIComponent(String(activeTokenId))}` : ''
+  return `${proto}//${window.location.host}${LOCAL_CHAT_API_BASE}/ws${query}`
 }
