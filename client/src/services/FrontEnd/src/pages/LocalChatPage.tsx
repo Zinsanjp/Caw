@@ -1239,7 +1239,7 @@ export const LocalChatPage: React.FC = () => {
           {canPost && selectedRoom ? (
             <form onSubmit={handleSend} className="flex items-end gap-1.5 md:gap-2">
               <textarea
-                rows={1}
+                rows={3}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1250,12 +1250,12 @@ export const LocalChatPage: React.FC = () => {
                 }}
                 maxLength={2000}
                 placeholder={t.placeholder}
-                className={`flex-1 resize-none rounded-xl px-2.5 py-1.5 min-h-[36px] h-9 text-sm leading-5 md:px-3 md:py-2 md:min-h-[3.5rem] md:h-14 md:text-sm border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
+                className={`flex-1 resize-none overflow-y-auto rounded-xl min-h-[4.75rem] h-[4.75rem] px-3 py-2 text-sm leading-5 border ${borderCls} ${isDark ? 'bg-zinc-900 text-white' : 'bg-gray-50 text-gray-900'}`}
               />
               <button
                 type="submit"
                 disabled={sending || !draft.trim()}
-                className="h-9 px-3 md:h-auto md:px-4 md:py-2 rounded-xl text-sm font-semibold bg-yellow-500 text-black hover:bg-yellow-400 disabled:opacity-50 cursor-pointer shrink-0"
+                className="self-end h-9 px-3 md:h-auto md:px-4 md:py-2 rounded-xl text-sm font-semibold bg-yellow-500 text-black hover:bg-yellow-400 disabled:opacity-50 cursor-pointer shrink-0"
               >
                 {t.send}
               </button>
