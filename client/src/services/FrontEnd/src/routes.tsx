@@ -77,6 +77,7 @@ const HelpPage = lazyWithReload(() => import("./pages/HelpPage"));
 const WhitepaperPage = lazyWithReload(() => import("./pages/WhitepaperPage"));
 const ManifestoPage = lazyWithReload(() => import("./pages/ManifestoPage"));
 const MessagesPage = lazyWithReload(() => import("./pages/Messages"));
+const LocalChatPage = lazyWithReload(() => import("./pages/LocalChatPage"));
 const InviteRedeemPage = lazyWithReload(() => import("./pages/InviteRedeemPage"));
 const BookmarksPage = lazyWithReload(() => import("./pages/Bookmarks"));
 const ExplorePage = lazyWithReload(() => import("./pages/Explore"));
@@ -148,6 +149,12 @@ export const layoutRoutes: RouteDef[] = [
   { path: "/notifications", component: <AuthGate><NotificationsPage /></AuthGate> },
   { path: "/messages", component: <AuthGate><MessagesPage /></AuthGate> },
   { path: "/messages/:username", component: <AuthGate><MessagesPage /></AuthGate> },
+  ...(import.meta.env.VITE_LOCAL_CHAT_ENABLED === 'true'
+    ? [
+        { path: "/local-chat", component: <LocalChatPage /> },
+        { path: "/local-chat/:roomId", component: <LocalChatPage /> },
+      ]
+    : []),
   { path: "/dm/invite/:token", component: <AuthGate><InviteRedeemPage /></AuthGate> },
   { path: "/settings", component: <AuthGate><SettingsPage /></AuthGate> },
   { path: "/settings/muted", component: <AuthGate><MutedContentPage /></AuthGate> },

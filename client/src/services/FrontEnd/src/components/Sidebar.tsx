@@ -35,7 +35,7 @@ import { API_HOST } from '~/api/client'
 import { useSignInModalStore } from '~/store/signInModalStore'
 import { useAuthStore } from '~/store/authStore'
 import { useModalStore } from '~/store'
-import { useT } from '~/i18n/I18nProvider'
+import { useT, useLocale } from '~/i18n/I18nProvider'
 
 const links = ['Home','Explore','Notifications','Messages','Profile'] as const
 
@@ -135,6 +135,7 @@ interface SidebarProps {
 
 const Sidebar: React.FC<SidebarProps> = ({ onNavigate, inDrawer = false }) => {
   const t = useT()
+  const locale = useLocale()
   const activeTokenId = useTokenDataStore(s => s.activeTokenId)
   const activeToken = useActiveToken()
   const { isDark, toggle } = useTheme()
@@ -323,6 +324,21 @@ const Sidebar: React.FC<SidebarProps> = ({ onNavigate, inDrawer = false }) => {
              </div>
             <span className="font-medium text-base sm:text-lg min-w-0 truncate">{t('nav.messages')}</span>
            </NavLink>
+
+           {import.meta.env.VITE_LOCAL_CHAT_ENABLED === 'true' && (
+             <NavLink
+               to="/local-chat"
+               onClick={() => onNavigate?.()}
+               className={({ isActive }) =>
+                 `relative flex items-center gap-3 px-4 py-3.5 sm:gap-3 sm:px-3 sm:py-3.5 rounded-2xl transition-colors duration-200 min-w-0 ${getNavLinkClasses(isActive || location.pathname.startsWith('/local-chat/'))}`
+               }
+             >
+              <HiOutlineChat className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
+              <span className="font-medium text-base sm:text-lg min-w-0 truncate">
+                {locale.startsWith('ja') ? 'ローカルチャット' : 'Local Chat'}
+              </span>
+             </NavLink>
+           )}
 
            <NavLink
              to="/bookmarks"
